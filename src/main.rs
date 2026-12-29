@@ -606,9 +606,9 @@ fn main() {
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 860.0))
         .build(&event_loop)
         .expect("window");
-    let _webview = wry::WebViewBuilder::new(&window)
+    let _webview = wry::WebViewBuilder::new()
         .with_url(&address)
-        .build()
+        .build(&window)
         .expect("webview");
     event_loop.run(move |event, _, control_flow| {
         *control_flow = tao::event_loop::ControlFlow::Wait;
