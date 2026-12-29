@@ -4,6 +4,7 @@
 mod analyze;
 mod app;
 mod data;
+mod scan;
 pub(crate) use eframe::egui;
 
 fn main() -> eframe::Result {

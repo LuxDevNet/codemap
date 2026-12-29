@@ -1,7 +1,7 @@
 // egui UI: left file tree, center 2D node map (the "original" column layout),
 // right inspector, test trace bar, search, themes. No browser, no server.
 
-use crate::data::{audit, build_graph, collect, collect_zip, open_repo, Edge, Graph, Tree};
+use crate::data::{audit, build_graph, collect, collect_zip, open_repo, Edge, FileEntry, Graph, Tree};
 use eframe::egui;
 use std::collections::{BTreeSet, HashSet};
 
@@ -106,7 +106,12 @@ pub struct CodemapApp {
     status: String,
     audit: Vec<(String, String, usize)>,
     view_off: egui::Vec2,
+    view_zoom: f32,
+    cam_vel: egui::Vec2,
+    zoom_vel: f32,
     auto_fit: bool,
+    /// background scan job: receiver + what it was called
+    pending: Option<(std::sync::mpsc::Receiver<Result<crate::scan::ScanResult, String>>, String)>,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -136,7 +141,11 @@ impl CodemapApp {
             status: "Open a folder, a git URL, or a zip to begin".into(),
             audit: vec![],
             view_off: egui::Vec2::ZERO,
+            view_zoom: 1.0,
+            cam_vel: egui::Vec2::ZERO,
+            zoom_vel: 0.0,
             auto_fit: true,
+            pending: None,
         };
         if !app.target.is_empty() {
             app.load_target(&app.target.clone());
@@ -146,7 +155,35 @@ impl CodemapApp {
 
     fn load_target(&mut self, target: &str) {
         self.status = format!("Reading {target}…");
-        let result = if std::path::Path::new(target).is_dir() {
+        let looks_git = target.starts_with("git@") || target.ends_with(".git");
+        let looks_url = target.starts_with("http://") || target.starts_with("https://");
+        let looks_domain = !looks_url
+            && !looks_git
+            && !target.contains('\\')
+            && !target.contains('/')
+            && target.contains('.')
+            && !std::path::Path::new(target).try_exists().unwrap_or(false);
+        // network targets crawl/clone on a worker thread; the UI stays responsive
+        let is_network = target.starts_with("http://")
+            || target.starts_with("https://")
+            || target.starts_with("git@")
+            || (!target.contains('\\') && !target.contains('/') && target.contains('.') && !std::path::Path::new(target).exists());
+        if is_network && !target.ends_with(".zip") {
+            let t = target.to_string();
+            self.status = format!("Scanning {target} in background…");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let r = if t.starts_with("git@") || t.ends_with(".git") {
+                    crate::data::open_repo(&t).map(|(name, files)| crate::scan::ScanResult { name, files, note: "repo".into() })
+                } else {
+                    crate::scan::crawl_site(&t)
+                };
+                let _ = tx.send(r);
+            });
+            self.pending = Some((rx, target.to_string()));
+            return;
+        }
+        let result: Result<(String, Vec<FileEntry>), String> = if std::path::Path::new(target).is_dir() {
             let name = std::path::Path::new(target)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -154,36 +191,48 @@ impl CodemapApp {
             Ok((name, collect(std::path::Path::new(target))))
         } else if target.ends_with(".zip") && std::path::Path::new(target).is_file() {
             collect_zip(std::path::Path::new(target))
-        } else if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("git@") {
+        } else if looks_git || (looks_url && target.ends_with(".git")) {
             open_repo(target)
+        } else if looks_url || looks_domain {
+            // scan any site/domain: crawl pages, map them as nodes
+            {
+                match crate::scan::crawl_site(target) {
+                    Ok(r) => {
+                        self.status = r.note.clone();
+                        Ok((r.name, r.files))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         } else {
-            Err("not a folder, zip, or git URL".into())
+            Err("not a folder, zip, git URL, or site domain".into())
         };
         match result {
-            Ok((name, files)) if !files.is_empty() => {
-                self.audit = audit(&files);
-                let g = build_graph(&name, files);
-                let t = Tree::build(&g.files);
-                // default open: roots of top dirs
-                self.open = HashSet::from(["".to_string()]);
-                for &k in &t.nodes[0].kids {
-                    if t.nodes[k].dir {
-                        self.open.insert(t.nodes[k].p.clone());
-                    }
-                }
-                self.tree_open = self.open.clone();
-                self.status = format!("{} · {} files · {} links · {} tests", g.name, g.files.len(), g.edges.len(), g.tests.len());
-                self.graph = Some(g);
-                self.tree = Some(t);
-                self.sel = None;
-                self.hops.clear();
-                self.auto_fit = true;
-            }
+            Ok((name, files)) if !files.is_empty() => self.adopt_graph(name, files),
             Ok((_, files)) => {
                 self.status = if files.is_empty() { "No files found there".into() } else { self.status.clone() };
             }
             Err(e) => self.status = format!("Could not open: {e}"),
         }
+    }
+
+    fn adopt_graph(&mut self, name: String, files: Vec<FileEntry>) {
+        self.audit = audit(&files);
+        let g = build_graph(&name, files);
+        let t = Tree::build(&g.files);
+        self.open = HashSet::from(["".to_string()]);
+        for &k in &t.nodes[0].kids {
+            if t.nodes[k].dir {
+                self.open.insert(t.nodes[k].p.clone());
+            }
+        }
+        self.tree_open = self.open.clone();
+        self.status = format!("{} · {} files · {} links · {} tests", g.name, g.files.len(), g.edges.len(), g.tests.len());
+        self.graph = Some(g);
+        self.tree = Some(t);
+        self.sel = None;
+        self.hops.clear();
+        self.auto_fit = true;
     }
 
     fn node_color(&self, tree: &Tree, ix: usize) -> egui::Color32 {
@@ -278,6 +327,27 @@ impl CodemapApp {
 impl eframe::App for CodemapApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // adopt finished background scans
+        if let Some((rx, name)) = &mut self.pending {
+            match rx.try_recv() {
+                Ok(Ok(scan)) => {
+                    self.status = scan.note.clone();
+                    self.adopt_graph(scan.name, scan.files);
+                    self.pending = None;
+                }
+                Ok(Err(e)) => {
+                    self.status = format!("Scan failed: {e}");
+                    self.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(300));
+                }
+                Err(_) => {
+                    self.status = format!("Scan of {name} dropped");
+                    self.pending = None;
+                }
+            }
+        }
         let bg = self.theme.bg;
         let text = self.theme.text;
         let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
@@ -327,6 +397,14 @@ impl CodemapApp {
             if ui.button("⬒ Open zip").clicked() {
                 if let Some(f) = rfd::FileDialog::new().add_filter("zip", &["zip"]).pick_file() {
                     self.load_target(&f.to_string_lossy());
+                }
+            }
+            if ui.button("🌐 Scan site").clicked() {
+                let url = self.search.trim().to_string();
+                if !url.is_empty() {
+                    self.load_target(&url);
+                } else {
+                    self.status = "Type a domain or URL in the search box, then Scan site".into();
                 }
             }
             let (ok_url, url) = {
@@ -655,15 +733,34 @@ impl CodemapApp {
             None => Vec::new(),
         };
 
-        // pan input
-        let pan = ctx.input(|i| i.smooth_scroll_delta) + ctx.input(|i| {
-            if i.pointer.secondary_down() || i.pointer.middle_down() {
-                i.pointer.delta()
-            } else {
-                egui::Vec2::ZERO
-            }
+        // ---- fluid camera: input adds velocity, velocity decays each frame ----
+        let dt = ctx.input(|i| i.stable_dt).max(1.0 / 240.0);
+        let (scroll, drag, zoom_in) = ctx.input(|i| {
+            (
+                i.smooth_scroll_delta,
+                if i.pointer.secondary_down() || i.pointer.middle_down() { i.pointer.delta() } else { egui::Vec2::ZERO },
+                i.smooth_scroll_delta.y,
+            )
         });
-        self.view_off += pan;
+        // wheel: zoom toward cursor (ctrl-free; shift+wheel pans horizontally)
+        if zoom_in.abs() > 18.0 {
+            self.zoom_vel += zoom_in * 0.0035;
+        }
+        // impulse from direct manipulation
+        self.cam_vel += drag * 12.0;
+        self.cam_vel += scroll * 12.0;
+        // zoom velocity decays and applies
+        self.zoom_vel *= (0.0001f32).powf(dt); // fast settle
+        self.view_zoom = (self.view_zoom * (1.0 + self.zoom_vel * dt)).clamp(0.25, 4.0);
+        // pan velocity decays with exponential damping => glide
+        let damp = (0.0025f32).powf(dt); // ~strong but smooth falloff
+        self.cam_vel *= damp;
+        // hard stop when tiny, to avoid eternal drift
+        if self.cam_vel.length() < 0.5 {
+            self.cam_vel = egui::Vec2::ZERO;
+        }
+        self.view_off += self.cam_vel * dt;
+
         if self.auto_fit {
             let content_w = (col.max(1) as f32) * (CW + 72.0);
             let content_h = (row.max(1) as f32 + 2.0) * ROW;
@@ -672,12 +769,20 @@ impl CodemapApp {
                 (avail.x - content_w.min(4000.0)).max(20.0) * 0.5,
                 30.0,
             );
+            self.view_zoom = 1.0;
+            self.cam_vel = egui::Vec2::ZERO;
             self.auto_fit = false;
         }
+        ctx.request_repaint(); // keep gliding even without input
 
         let painter = ui.painter();
         let off = self.view_off;
-        let to_screen = |colf: f32, rowf: f32| egui::pos2(off.x + colf * (CW + 72.0) + CW / 2.0, off.y + rowf * ROW + CH / 2.0);
+        let z = self.view_zoom;
+        let to_screen = |colf: f32, rowf: f32| {
+            let base = egui::pos2(off.x + colf * (CW + 72.0) + CW / 2.0, off.y + rowf * ROW + CH / 2.0);
+            let center = egui::pos2(off.x + 60.0, off.y + 40.0);
+            center + (base - center) * z
+        };
 
         // edges (between visible boxes)
         let base_alpha = if lit.is_empty() { 0.45 } else { 0.10 };
@@ -708,7 +813,7 @@ impl CodemapApp {
         for b in &boxes {
             let n = &tree.nodes[b.node];
             let p = to_screen(b.x, b.y);
-            let size = egui::vec2(CW, CH - 6.0);
+            let size = egui::vec2(CW * z, (CH - 6.0) * z);
             let rect = egui::Rect::from_center_size(p, size);
             let color = if b.test_card { self.theme.accent } else { self.node_color(tree, b.node) };
             let on = lit.is_empty() || lit.contains(&n.p);
@@ -719,10 +824,10 @@ impl CodemapApp {
             let is_test = self.graph.as_ref().map(|g| g.test_by.contains_key(&n.p)).unwrap_or(false);
             let label = if is_test && !n.dir { format!("{} · test", n.name) } else if n.dir { format!("{}/", n.name) } else { n.name.clone() };
             painter.text(
-                egui::pos2(rect.left() + 8.0, p.y),
+                egui::pos2(rect.left() + 8.0 * z, p.y),
                 egui::Align2::LEFT_CENTER,
                 label,
-                egui::FontId::proportional(12.5),
+                egui::FontId::proportional((12.5 * z).clamp(7.0, 30.0)),
                 if on { self.theme.text } else { self.theme.text2.gamma_multiply(0.5) },
             );
             let resp = ui.interact(rect, egui::Id::new(&n.p), egui::Sense::click());

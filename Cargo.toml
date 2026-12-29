@@ -12,6 +12,7 @@ tempfile = "3"
 zip = { version = "2", features = ["deflate"] }
 eframe = "0.38"
 rfd = "0.18"
+ureq = "3"
 
 [profile.release]
 opt-level = 2
